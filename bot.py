@@ -27,7 +27,8 @@ PORT = int(os.getenv("PORT", "10000"))
 
 MAX_GROUPS = 100              # максимум групп в списке одного аккаунта
 PAGE_SIZE = 20                # кнопок на странице
-MAX_ACCOUNTS = 20             # максимум аккаунтов
+MAX_ACCOUNTS = 20             # максимум аккаунтов (общий / для админов)
+MAX_USER_ACCOUNTS = 1         # максимум аккаунтов для обычного пользователя
 MIN_INTERVAL_MIN = 1          # границы ручного ввода интервала (минуты)
 MAX_INTERVAL_MIN = 1440
 DEFAULT_SEND_DELAY_SEC = 30   # задержка между отправкой сообщений (секунды)
@@ -497,6 +498,20 @@ async def try_delete(m: Message):
         pass
 
 
+def get_visible_accounts(user_id: int | None, is_admin: bool) -> dict[str, dict]:
+    """Админам видны все аккаунты, обычному пользователю — только добавленные им."""
+    accs = db.data["accounts"]
+    if is_admin:
+        return accs
+    if not user_id:
+        return {}
+    return {uid: a for uid, a in accs.items() if a.get("added_by") == user_id}
+
+
+def get_account_limit(is_admin: bool) -> int:
+    return MAX_ACCOUNTS if is_admin else MAX_USER_ACCOUNTS
+
+
 def format_tg_user(u: User | None) -> str:
     if not u:
         return "неизвестный пользователь"
@@ -826,8 +841,9 @@ async def cb_admin_get_code(cb: CallbackQuery, is_admin: bool):
 
 
 # ---------------------------------------------------------------- регистрация
-def reg_text() -> str:
-    accs = db.data["accounts"]
+def reg_text(user_id: int | None, is_admin: bool) -> str:
+    accs = get_visible_accounts(user_id, is_admin)
+    limit = get_account_limit(is_admin)
     if accs:
         body = "\n".join(
             f"{i}. {esc(a['name'])} ({esc(a['phone'])})"
@@ -836,39 +852,58 @@ def reg_text() -> str:
     else:
         body = "Пока нет ни одного аккаунта."
     return (
-        f"📲 <b>Регистрация</b>\nАккаунты ({len(accs)}/{MAX_ACCOUNTS}):\n{body}\n\n"
+        f"📲 <b>Регистрация</b>\nАккаунты ({len(accs)}/{limit}):\n{body}\n\n"
         "Нажми 🗑, чтобы удалить аккаунт."
     )
 
 
-def kb_reg():
-    rows = [[B(f"🗑 {a['name']}"[:40], f"rdel:{uid}")] for uid, a in db.data["accounts"].items()]
-    rows += [[B("➕ Добавить аккаунт", "radd")], [B("⬅️ Назад", "menu")]]
+def kb_reg(user_id: int | None, is_admin: bool):
+    accs = get_visible_accounts(user_id, is_admin)
+    limit = get_account_limit(is_admin)
+    rows = [[B(f"🗑 {a['name']}"[:40], f"rdel:{uid}")] for uid, a in accs.items()]
+    if len(accs) < limit:
+        rows.append([B("➕ Добавить аккаунт", "radd")])
+    rows.append([B("⬅️ Назад", "menu")])
     return KB(*rows)
 
 
 @router.callback_query(F.data == "reg")
-async def cb_reg(cb: CallbackQuery, state: FSMContext):
+async def cb_reg(cb: CallbackQuery, state: FSMContext, is_admin: bool):
     await reset(state)
+    uid = cb.from_user.id if cb.from_user else None
     await cb.answer()
-    await show(cb, reg_text(), kb_reg())
+    await show(cb, reg_text(uid, is_admin), kb_reg(uid, is_admin))
 
 
 @router.callback_query(F.data.startswith("rdel:"))
-async def cb_rdel(cb: CallbackQuery, bc: Broadcaster):
-    uid = cb.data.split(":", 1)[1]
-    db.data["accounts"].pop(uid, None)
-    groups_cache.pop(uid, None)
-    bc.drop(uid)
+async def cb_rdel(cb: CallbackQuery, bc: Broadcaster, is_admin: bool):
+    acc_uid = cb.data.split(":", 1)[1]
+    user_id = cb.from_user.id if cb.from_user else None
+    acc = db.data["accounts"].get(acc_uid)
+    if not acc:
+        await cb.answer("Аккаунт не найден", show_alert=True)
+        return
+    if not is_admin and acc.get("added_by") != user_id:
+        await cb.answer("Нельзя удалить чужой аккаунт", show_alert=True)
+        return
+    db.data["accounts"].pop(acc_uid, None)
+    groups_cache.pop(acc_uid, None)
+    bc.drop(acc_uid)
     await db.save()
     await cb.answer("Аккаунт удалён")
-    await show(cb, reg_text(), kb_reg())
+    await show(cb, reg_text(user_id, is_admin), kb_reg(user_id, is_admin))
 
 
 @router.callback_query(F.data == "radd")
-async def cb_radd(cb: CallbackQuery, state: FSMContext):
+async def cb_radd(cb: CallbackQuery, state: FSMContext, is_admin: bool):
+    user_id = cb.from_user.id if cb.from_user else None
+    visible = get_visible_accounts(user_id, is_admin)
+    limit = get_account_limit(is_admin)
+    if len(visible) >= limit:
+        await cb.answer(f"Достигнут лимит: максимум {limit} аккаунт(ов)", show_alert=True)
+        return
     if len(db.data["accounts"]) >= MAX_ACCOUNTS:
-        await cb.answer(f"Максимум {MAX_ACCOUNTS} аккаунтов", show_alert=True)
+        await cb.answer(f"Достигнут общий лимит бота ({MAX_ACCOUNTS} аккаунтов)", show_alert=True)
         return
     await reset(state)
     await state.set_state(Reg.phone)
@@ -882,7 +917,16 @@ async def cb_radd(cb: CallbackQuery, state: FSMContext):
 
 
 @router.message(Reg.phone)
-async def reg_phone(m: Message, state: FSMContext):
+async def reg_phone(m: Message, state: FSMContext, is_admin: bool):
+    user_id = m.from_user.id if m.from_user else None
+    if len(get_visible_accounts(user_id, is_admin)) >= get_account_limit(is_admin):
+        await state.clear()
+        await m.answer(
+            f"❌ Лимит аккаунтов исчерпан (максимум {get_account_limit(is_admin)}).",
+            reply_markup=kb_reg(user_id, is_admin),
+        )
+        return
+
     phone = re.sub(r"[^\d+]", "", m.text or "")
     if not phone.startswith("+"):
         phone = "+" + phone
@@ -902,17 +946,23 @@ async def reg_phone(m: Message, state: FSMContext):
     except FloodWaitError as e:
         await client.disconnect()
         await state.clear()
-        await m.answer(f"⏳ Telegram просит подождать {e.seconds} сек. Попробуй позже.", reply_markup=kb_reg())
+        await m.answer(
+            f"⏳ Telegram просит подождать {e.seconds} сек. Попробуй позже.",
+            reply_markup=kb_reg(user_id, is_admin),
+        )
         return
     except ApiIdInvalidError:
         await client.disconnect()
         await state.clear()
-        await m.answer("❌ API_ID / API_HASH неверные. Проверь переменные окружения.", reply_markup=kb_reg())
+        await m.answer(
+            "❌ API_ID / API_HASH неверные. Проверь переменные окружения.",
+            reply_markup=kb_reg(user_id, is_admin),
+        )
         return
     except Exception as e:
         await client.disconnect()
         await state.clear()
-        await m.answer(f"❌ Ошибка: {esc(type(e).__name__)}", reply_markup=kb_reg())
+        await m.answer(f"❌ Ошибка: {esc(type(e).__name__)}", reply_markup=kb_reg(user_id, is_admin))
         return
 
     pending["login"] = {
@@ -930,7 +980,7 @@ async def reg_phone(m: Message, state: FSMContext):
     )
 
 
-async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot, p: dict):
+async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot, p: dict, is_admin: bool):
     client = p["client"]
     me = await client.get_me()
     session = client.session.save()
@@ -938,15 +988,23 @@ async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot,
     pending.pop("login", None)
     await state.clear()
 
+    user_id = m.from_user.id if m.from_user else None
     uid = str(me.id)
     old = db.data["accounts"].get(uid, {})
+    if uid not in db.data["accounts"] and len(get_visible_accounts(user_id, is_admin)) >= get_account_limit(is_admin):
+        await m.answer(
+            f"❌ Лимит аккаунтов исчерпан (максимум {get_account_limit(is_admin)}).",
+            reply_markup=kb_reg(user_id, is_admin),
+        )
+        return
+
     name = me.first_name or me.username or uid
     acc = {
         "session": session,
         "name": name,
         "phone": p["phone"],
         "password": p.get("password") or old.get("password") or "",
-        "added_by": m.from_user.id if m.from_user else None,
+        "added_by": user_id,
         "groups": old.get("groups", []),
     }
     db.data["accounts"][uid] = acc
@@ -956,16 +1014,17 @@ async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot,
         bc.ensure(uid)
 
     await notify_admins_registration(bot, m, uid, acc)
-    await m.answer(f"✅ Аккаунт <b>{esc(name)}</b> добавлен!", reply_markup=kb_reg())
+    await m.answer(f"✅ Аккаунт <b>{esc(name)}</b> добавлен!", reply_markup=kb_reg(user_id, is_admin))
 
 
 @router.message(Reg.code)
-async def reg_code(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot):
+async def reg_code(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot, is_admin: bool):
     p = pending.get("login")
+    user_id = m.from_user.id if m.from_user else None
     await try_delete(m)
     if not p:
         await state.clear()
-        await m.answer("Сессия входа устарела, начни заново.", reply_markup=kb_reg())
+        await m.answer("Сессия входа устарела, начни заново.", reply_markup=kb_reg(user_id, is_admin))
         return
     code = re.sub(r"\D", "", m.text or "")
     try:
@@ -980,24 +1039,25 @@ async def reg_code(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot):
     except PhoneCodeExpiredError:
         await drop_pending()
         await state.clear()
-        await m.answer("⌛ Код истёк. Начни регистрацию заново.", reply_markup=kb_reg())
+        await m.answer("⌛ Код истёк. Начни регистрацию заново.", reply_markup=kb_reg(user_id, is_admin))
         return
     except Exception as e:
         await drop_pending()
         await state.clear()
-        await m.answer(f"❌ Ошибка входа: {esc(type(e).__name__)}", reply_markup=kb_reg())
+        await m.answer(f"❌ Ошибка входа: {esc(type(e).__name__)}", reply_markup=kb_reg(user_id, is_admin))
         return
-    await finish_login(m, state, bc, bot, p)
+    await finish_login(m, state, bc, bot, p, is_admin)
 
 
 @router.message(Reg.password)
-async def reg_password(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot):
+async def reg_password(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot, is_admin: bool):
     p = pending.get("login")
+    user_id = m.from_user.id if m.from_user else None
     pw = m.text or ""
     await try_delete(m)
     if not p:
         await state.clear()
-        await m.answer("Сессия входа устарела, начни заново.", reply_markup=kb_reg())
+        await m.answer("Сессия входа устарела, начни заново.", reply_markup=kb_reg(user_id, is_admin))
         return
     try:
         await p["client"].sign_in(password=pw)
@@ -1007,25 +1067,26 @@ async def reg_password(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot)
     except Exception as e:
         await drop_pending()
         await state.clear()
-        await m.answer(f"❌ Ошибка входа: {esc(type(e).__name__)}", reply_markup=kb_reg())
+        await m.answer(f"❌ Ошибка входа: {esc(type(e).__name__)}", reply_markup=kb_reg(user_id, is_admin))
         return
     p["password"] = pw
-    await finish_login(m, state, bc, bot, p)
+    await finish_login(m, state, bc, bot, p, is_admin)
 
 
 # ---------------------------------------------------------------- настройки
-def settings_text() -> str:
+def settings_text(user_id: int | None, is_admin: bool) -> str:
     d = db.data
     t = d["text"]
-    formatted = format_broadcast_text(t)
+    formatted = format_broadcast_text(t, owner_id=user_id)
     preview = esc(formatted[:150] + ("…" if len(formatted) > 150 else "")) if formatted else "— не задан"
-    n_groups = sum(len(a.get("groups", [])) for a in d["accounts"].values())
+    visible_accs = get_visible_accounts(user_id, is_admin)
+    n_groups = sum(len(a.get("groups", [])) for a in visible_accs.values())
     status = "🟢 работает" if d["running"] else "🔴 остановлена"
     delay_val = max(d.get("delay_sec", DEFAULT_SEND_DELAY_SEC), DEFAULT_SEND_DELAY_SEC)
     return (
         "⚙️ <b>Настройки рассылки</b>\n\n"
         f"📝 Текст: {preview}\n"
-        f"👤 Аккаунтов: {len(d['accounts'])}, 👥 групп выбрано: {n_groups}\n"
+        f"👤 Аккаунтов: {len(visible_accs)}/{get_account_limit(is_admin)}, 👥 групп выбрано: {n_groups}\n"
         f"⏱ Интервал: каждые {d['interval_min']} мин\n"
         f"🕐 Пауза между сообщениями: {delay_val} сек\n"
         f"Статус: {status}"
@@ -1045,10 +1106,11 @@ def kb_settings():
 
 
 @router.callback_query(F.data == "set")
-async def cb_set(cb: CallbackQuery, state: FSMContext):
+async def cb_set(cb: CallbackQuery, state: FSMContext, is_admin: bool):
     await reset(state)
+    user_id = cb.from_user.id if cb.from_user else None
     await cb.answer()
-    await show(cb, settings_text(), kb_settings())
+    await show(cb, settings_text(user_id, is_admin), kb_settings())
 
 
 # ----- текст
@@ -1065,14 +1127,15 @@ async def cb_stext(cb: CallbackQuery, state: FSMContext):
 
 
 @router.message(Edit.text)
-async def msg_text(m: Message, state: FSMContext):
+async def msg_text(m: Message, state: FSMContext, is_admin: bool):
     if not m.text:
         await m.answer("Нужен обычный текст. Отправь ещё раз:", reply_markup=kb_cancel("set"))
         return
+    user_id = m.from_user.id if m.from_user else None
     db.data["text"] = m.text[:4000]
     await db.save()
     await state.clear()
-    await m.answer("✅ Текст сохранён.\n\n" + settings_text(), reply_markup=kb_settings())
+    await m.answer("✅ Текст сохранён.\n\n" + settings_text(user_id, is_admin), reply_markup=kb_settings())
 
 
 # ----- время
@@ -1150,7 +1213,8 @@ async def msg_interval(m: Message, state: FSMContext):
 
 # ----- запуск / остановка
 @router.callback_query(F.data == "run")
-async def cb_run(cb: CallbackQuery, bc: Broadcaster):
+async def cb_run(cb: CallbackQuery, bc: Broadcaster, is_admin: bool):
+    user_id = cb.from_user.id if cb.from_user else None
     if db.data["running"]:
         db.data["running"] = False
         await db.save()
@@ -1167,17 +1231,19 @@ async def cb_run(cb: CallbackQuery, bc: Broadcaster):
         await db.save()
         bc.start_all()
         await cb.answer("Рассылка запущена 🚀")
-    await show(cb, settings_text(), kb_settings())
+    await show(cb, settings_text(user_id, is_admin), kb_settings())
 
 
 # ----- статус
 @router.callback_query(F.data == "status")
-async def cb_status(cb: CallbackQuery, bc: Broadcaster):
+async def cb_status(cb: CallbackQuery, bc: Broadcaster, is_admin: bool):
     d = db.data
+    user_id = cb.from_user.id if cb.from_user else None
+    visible_accs = get_visible_accounts(user_id, is_admin)
     lines = [f"📊 <b>Статус:</b> {'🟢 работает' if d['running'] else '🔴 остановлена'}\n"]
-    if not d["accounts"]:
+    if not visible_accs:
         lines.append("Аккаунтов нет.")
-    for uid, a in d["accounts"].items():
+    for uid, a in visible_accs.items():
         st = bc.stats.get(uid)
         if st is None:
             res = "ещё не отправляли"
@@ -1252,9 +1318,10 @@ async def open_groups(cb: CallbackQuery, uid: str, page: int = 0, reload: bool =
 
 
 @router.callback_query(F.data == "groups")
-async def cb_groups(cb: CallbackQuery, state: FSMContext):
+async def cb_groups(cb: CallbackQuery, state: FSMContext, is_admin: bool):
     await reset(state)
-    accs = db.data["accounts"]
+    user_id = cb.from_user.id if cb.from_user else None
+    accs = get_visible_accounts(user_id, is_admin)
     if not accs:
         await cb.answer("Сначала добавь аккаунт в «Регистрация»", show_alert=True)
         return
@@ -1271,30 +1338,51 @@ async def cb_groups(cb: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data.startswith("gacc:"))
-async def cb_gacc(cb: CallbackQuery):
+async def cb_gacc(cb: CallbackQuery, is_admin: bool):
+    uid = cb.data.split(":")[1]
+    user_id = cb.from_user.id if cb.from_user else None
+    acc = db.data["accounts"].get(uid)
+    if not acc or (not is_admin and acc.get("added_by") != user_id):
+        await cb.answer("Нет доступа к этому аккаунту", show_alert=True)
+        return
     await cb.answer()
-    await open_groups(cb, cb.data.split(":")[1])
+    await open_groups(cb, uid)
 
 
 @router.callback_query(F.data.startswith("gr:"))
-async def cb_gr(cb: CallbackQuery):
+async def cb_gr(cb: CallbackQuery, is_admin: bool):
+    uid = cb.data.split(":")[1]
+    user_id = cb.from_user.id if cb.from_user else None
+    acc = db.data["accounts"].get(uid)
+    if not acc or (not is_admin and acc.get("added_by") != user_id):
+        await cb.answer("Нет доступа к этому аккаунту", show_alert=True)
+        return
     await cb.answer()
-    await open_groups(cb, cb.data.split(":")[1], reload=True)
+    await open_groups(cb, uid, reload=True)
 
 
 @router.callback_query(F.data.startswith("gp:"))
-async def cb_gp(cb: CallbackQuery):
+async def cb_gp(cb: CallbackQuery, is_admin: bool):
     _, uid, page = cb.data.split(":")
+    user_id = cb.from_user.id if cb.from_user else None
+    acc = db.data["accounts"].get(uid)
+    if not acc or (not is_admin and acc.get("added_by") != user_id):
+        await cb.answer("Нет доступа к этому аккаунту", show_alert=True)
+        return
     await cb.answer()
     await open_groups(cb, uid, int(page))
 
 
 @router.callback_query(F.data.startswith("gt:"))
-async def cb_gt(cb: CallbackQuery):
+async def cb_gt(cb: CallbackQuery, is_admin: bool):
     _, uid, i, page = cb.data.split(":")
+    user_id = cb.from_user.id if cb.from_user else None
     acc = db.data["accounts"].get(uid)
     groups = groups_cache.get(uid)
-    if not acc or groups is None or int(i) >= len(groups):
+    if not acc or (not is_admin and acc.get("added_by") != user_id):
+        await cb.answer("Нет доступа к этому аккаунту", show_alert=True)
+        return
+    if groups is None or int(i) >= len(groups):
         await cb.answer("Список устарел, открываю заново…")
         await open_groups(cb, uid, int(page), reload=True)
         return
