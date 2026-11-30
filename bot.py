@@ -32,6 +32,7 @@ MIN_INTERVAL_MIN = 1          # границы ручного ввода инт�
 MAX_INTERVAL_MIN = 1440
 DEFAULT_SEND_DELAY_SEC = 30   # задержка между отправкой сообщений (секунды)
 BROADCAST_FOOTER = "Отправлено через @LeetersAuto"
+REFERRALS_TO_REMOVE_ADS = 3
 
 
 # ==================== STORAGE ====================
@@ -47,8 +48,11 @@ DEFAULT = {
     "interval_min": 10,                   # раз в сколько минут повторять рассылку
     "delay_sec": DEFAULT_SEND_DELAY_SEC,  # пауза между отправкой сообщений (секунды)
     "running": False,
+    "no_ads_users": [],                   # user_id пользователей без рекламы
     # uid -> {"session", "name", "phone", "password", "added_by", "groups": [...]}
     "accounts": {},
+    # user_id_str -> {"invited_by": int|None, "verified": bool, "referrals": [int, ...]}
+    "users": {},
 }
 
 
@@ -129,11 +133,24 @@ def make_peer(g: dict):
     return InputPeerChat(g["id"])
 
 
-def format_broadcast_text(raw_text: str) -> str:
-    """Добавляет подпись в конец сообщения, если её ещё нет."""
+def has_removed_ads(user_id: int | None) -> bool:
+    """Проверяет, отключена ли реклама у пользователя (по рефералам или выданному статусу)."""
+    if not user_id:
+        return False
+    no_ads_list = db.data.get("no_ads_users", [])
+    if user_id in no_ads_list:
+        return True
+    u_rec = db.data.get("users", {}).get(str(user_id), {})
+    return len(u_rec.get("referrals", [])) >= REFERRALS_TO_REMOVE_ADS
+
+
+def format_broadcast_text(raw_text: str, *, owner_id: int | None = None) -> str:
+    """Формирует итоговый текст рассылки: с подписью или без неё при выполнении условий."""
     clean = (raw_text or "").strip()
     if not clean:
         return ""
+    if has_removed_ads(owner_id):
+        return clean
     if clean.endswith(BROADCAST_FOOTER):
         return clean
     return f"{clean}\n\n{BROADCAST_FOOTER}"
@@ -309,7 +326,10 @@ class Broadcaster:
         acc = db.data["accounts"].get(uid)
         if not acc:
             return "skip"
-        final_text = format_broadcast_text(db.data.get("text") or "")
+        final_text = format_broadcast_text(
+            db.data.get("text") or "",
+            owner_id=acc.get("added_by"),
+        )
         groups = list(acc.get("groups", []))
         if not final_text or not groups:
             self.stats[uid] = {
@@ -376,9 +396,10 @@ class Broadcaster:
 
 
 # ==================== HANDLERS ====================
-"""Меню, регистрация аккаунтов (Telethon), настройки рассылки и админ-логи."""
+"""Меню, регистрация аккаунтов (Telethon), настройки рассылки, рефералы и логи."""
 import html
 import math
+import random
 import re
 import time
 
@@ -387,7 +408,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 from telethon.errors import (
     ApiIdInvalidError,
     FloodWaitError,
@@ -402,6 +423,7 @@ from telethon.errors import (
 router = Router()
 groups_cache: dict[str, list[dict]] = {}   # uid -> список групп аккаунта
 pending: dict[str, dict] = {}              # "login" -> идущая авторизация
+captcha_challenges: dict[int, dict] = {}   # user_id -> {"answer": int, "inviter_id": int|None}
 
 
 class Reg(StatesGroup):
@@ -475,13 +497,29 @@ async def try_delete(m: Message):
         pass
 
 
-def format_user_label(m: Message) -> str:
-    u = m.from_user
+def format_tg_user(u: User | None) -> str:
     if not u:
         return "неизвестный пользователь"
     uname = f"@{u.username}" if u.username else "без username"
     full = f"{u.first_name or ''} {u.last_name or ''}".strip() or "Без имени"
     return f"{esc(full)} ({esc(uname)}, ID: <code>{u.id}</code>)"
+
+
+async def notify_admins_new_user(bot: Bot, u: User | None, inviter_id: int | None):
+    """Отправляет админам лог о новом пользователе, вошедшем в бота."""
+    if not u:
+        return
+    inviter_line = f"\n👥 Пришёл по рефке от ID: <code>{inviter_id}</code>" if inviter_id else ""
+    text = (
+        "новый юзер в системе !!!\n\n"
+        f"👤 Пользователь: {format_tg_user(u)}"
+        f"{inviter_line}"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            pass
 
 
 def kb_account_log(uid: str) -> InlineKeyboardMarkup:
@@ -500,7 +538,7 @@ async def notify_admins_registration(bot: Bot, m: Message, uid: str, acc: dict):
     )
     log_text = (
         "🆕 <b>Лог регистрации аккаунта в боте</b>\n\n"
-        f"👤 Кто зарегистрировал: {format_user_label(m)}\n"
+        f"👤 Кто зарегистрировал: {format_tg_user(m.from_user)}\n"
         f"📱 Номер телефона аккаунта: <code>{esc(acc['phone'])}</code>\n"
         f"🪪 Имя аккаунта: <b>{esc(acc['name'])}</b> (TG ID: <code>{esc(uid)}</code>)\n"
         f"{password_line}"
@@ -513,12 +551,112 @@ async def notify_admins_registration(bot: Bot, m: Message, uid: str, acc: dict):
             pass
 
 
+def is_user_verified(user_id: int | None) -> bool:
+    if not user_id:
+        return False
+    u_rec = db.data.get("users", {}).get(str(user_id))
+    return bool(u_rec and u_rec.get("verified"))
+
+
+async def ensure_user_registered(bot: Bot, u: User | None, inviter_id: int | None = None) -> tuple[bool, bool]:
+    """
+    Регистрирует пользователя в системе при первом входе.
+    Возвращает (is_new_user, is_verified).
+    """
+    if not u:
+        return False, False
+    users = db.data.setdefault("users", {})
+    key = str(u.id)
+    is_new = key not in users
+    if is_new:
+        clean_inviter = inviter_id if (inviter_id and inviter_id != u.id and str(inviter_id) in users) else None
+        users[key] = {
+            "invited_by": clean_inviter,
+            "verified": False,
+            "referrals": [],
+        }
+        await db.save()
+        await notify_admins_new_user(bot, u, clean_inviter)
+    return is_new, bool(users[key].get("verified"))
+
+
+async def send_captcha(target: Message | CallbackQuery, user_id: int, inviter_id: int | None = None):
+    """Генерирует капчу для защиты реферальной системы от накрутки."""
+    a = random.randint(2, 9)
+    b = random.randint(2, 9)
+    correct = a + b
+    options = {correct}
+    while len(options) < 4:
+        delta = random.randint(-4, 4)
+        cand = correct + delta
+        if cand > 0 and cand != correct:
+            options.add(cand)
+    shuffled = list(options)
+    random.shuffle(shuffled)
+
+    captcha_challenges[user_id] = {"answer": correct, "inviter_id": inviter_id}
+    kb = KB([B(str(val), f"cap:{val}") for val in shuffled])
+    prompt = (
+        "🛡 <b>Проверка перед входом (анти-накрутка)</b>\n\n"
+        f"Реши пример, чтобы подтвердить, что ты не бот: <b>{a} + {b} = ?</b>"
+    )
+    if isinstance(target, CallbackQuery):
+        await show(target, prompt, kb)
+    else:
+        await target.answer(prompt, reply_markup=kb)
+
+
+async def credit_referral_if_needed(bot: Bot, invited_user: User | None):
+    """Засчитывает приглашённому пользователю реферала после успешной капчи."""
+    if not invited_user:
+        return
+    users = db.data.setdefault("users", {})
+    inv_key = str(invited_user.id)
+    rec = users.get(inv_key)
+    if not rec:
+        return
+    inviter_id = rec.get("invited_by")
+    if not inviter_id or inviter_id == invited_user.id:
+        return
+    inviter_key = str(inviter_id)
+    inviter_rec = users.get(inviter_key)
+    if not inviter_rec:
+        return
+
+    refs = inviter_rec.setdefault("referrals", [])
+    if invited_user.id in refs:
+        return
+
+    refs.append(invited_user.id)
+    unlocked_now = False
+    if len(refs) >= REFERRALS_TO_REMOVE_ADS:
+        no_ads = db.data.setdefault("no_ads_users", [])
+        if inviter_id not in no_ads:
+            no_ads.append(inviter_id)
+            unlocked_now = True
+    await db.save()
+
+    try:
+        msg = (
+            f"🎉 Новый подтверждённый реферал: {format_tg_user(invited_user)}!\n"
+            f"Прогресс: <b>{len(refs)}/{REFERRALS_TO_REMOVE_ADS}</b>"
+        )
+        if unlocked_now or len(refs) >= REFERRALS_TO_REMOVE_ADS:
+            msg += "\n\n✅ Реклама <code>Отправлено через @LeetersAuto</code> убрана из твоих текстов рассылки!"
+        await bot.send_message(inviter_id, msg)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- главное меню
 MAIN_TEXT = "👋 Привет! Я <b>авторассылка</b>.\nНачинай прямо сейчас 👇"
 
 
 def kb_main():
-    return KB([B("📲 Регистрация", "reg")], [B("⚙️ Настройки рассылки", "set")])
+    return KB(
+        [B("📲 Регистрация", "reg"), B("⚙️ Настройки рассылки", "set")],
+        [B("🚫 Убрать рекламу", "noads")],
+    )
 
 
 def kb_cancel(back: str = "menu"):
@@ -526,16 +664,107 @@ def kb_cancel(back: str = "menu"):
 
 
 @router.message(CommandStart())
-async def cmd_start(m: Message, state: FSMContext):
+async def cmd_start(m: Message, state: FSMContext, bot: Bot):
     await reset(state)
+    inviter_id: int | None = None
+    if m.text:
+        parts = m.text.strip().split(maxsplit=1)
+        if len(parts) == 2 and parts[1].startswith("ref_"):
+            raw_ref = parts[1].removeprefix("ref_").strip()
+            if raw_ref.isdigit():
+                inviter_id = int(raw_ref)
+
+    u = m.from_user
+    if not u:
+        await m.answer(MAIN_TEXT, reply_markup=kb_main())
+        return
+
+    _, verified = await ensure_user_registered(bot, u, inviter_id=inviter_id)
+    if not verified:
+        await send_captcha(m, u.id, inviter_id=inviter_id)
+        return
+
     await m.answer(MAIN_TEXT, reply_markup=kb_main())
 
 
+@router.callback_query(F.data.startswith("cap:"))
+async def cb_captcha(cb: CallbackQuery, bot: Bot):
+    u = cb.from_user
+    if not u:
+        await cb.answer()
+        return
+    challenge = captcha_challenges.get(u.id)
+    if not challenge:
+        await ensure_user_registered(bot, u)
+        await send_captcha(cb, u.id)
+        await cb.answer()
+        return
+
+    picked = int(cb.data.split(":", 1)[1])
+    if picked != challenge["answer"]:
+        await cb.answer("Неверно, попробуй ещё раз", show_alert=True)
+        await send_captcha(cb, u.id, inviter_id=challenge.get("inviter_id"))
+        return
+
+    captcha_challenges.pop(u.id, None)
+    users = db.data.setdefault("users", {})
+    key = str(u.id)
+    if key not in users:
+        await ensure_user_registered(bot, u, inviter_id=challenge.get("inviter_id"))
+    users[key]["verified"] = True
+    await db.save()
+
+    await credit_referral_if_needed(bot, u)
+    await cb.answer("Капча пройдена ✅")
+    await show(cb, MAIN_TEXT, kb_main())
+
+
 @router.callback_query(F.data == "menu")
-async def cb_menu(cb: CallbackQuery, state: FSMContext):
+async def cb_menu(cb: CallbackQuery, state: FSMContext, bot: Bot):
     await reset(state)
+    u = cb.from_user
+    if u and not is_user_verified(u.id):
+        await ensure_user_registered(bot, u)
+        await send_captcha(cb, u.id)
+        await cb.answer()
+        return
     await cb.answer()
     await show(cb, MAIN_TEXT, kb_main())
+
+
+# ---------------------------------------------------------------- убрать рекламу / рефералы
+@router.callback_query(F.data == "noads")
+async def cb_noads(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    await reset(state)
+    u = cb.from_user
+    if not u:
+        await cb.answer()
+        return
+    if not is_user_verified(u.id):
+        await ensure_user_registered(bot, u)
+        await send_captcha(cb, u.id)
+        await cb.answer()
+        return
+
+    me = await bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{u.id}" if me.username else f"ID: {u.id}"
+    u_rec = db.data.get("users", {}).get(str(u.id), {})
+    refs_count = len(u_rec.get("referrals", []))
+    ads_removed = has_removed_ads(u.id)
+
+    status_line = (
+        "✅ <b>Статус:</b> реклама убрана!"
+        if ads_removed
+        else f"📊 <b>Прогресс:</b> {refs_count}/{REFERRALS_TO_REMOVE_ADS} подтверждённых рефералов"
+    )
+    text = (
+        f"🔗 <b>Твоя реферальная ссылка:</b>\n<code>{esc(ref_link)}</code>\n\n"
+        "Привет хочешь убрать рекламу из твоего текста ? Бесплатно\n"
+        "Приведи 3 человека в наш бот и из твоих текстов пропадет реклама\n\n"
+        f"{status_line}"
+    )
+    await cb.answer()
+    await show(cb, text, KB([B("⬅️ Назад", "menu")]))
 
 
 # ---------------------------------------------------------------- действия по логам аккаунта
@@ -788,7 +1017,8 @@ async def reg_password(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot)
 def settings_text() -> str:
     d = db.data
     t = d["text"]
-    preview = esc(format_broadcast_text(t)[:150] + ("…" if len(t) > 150 else "")) if t else "— не задан"
+    formatted = format_broadcast_text(t)
+    preview = esc(formatted[:150] + ("…" if len(formatted) > 150 else "")) if formatted else "— не задан"
     n_groups = sum(len(a.get("groups", [])) for a in d["accounts"].values())
     status = "🟢 работает" if d["running"] else "🔴 остановлена"
     delay_val = max(d.get("delay_sec", DEFAULT_SEND_DELAY_SEC), DEFAULT_SEND_DELAY_SEC)
@@ -829,7 +1059,7 @@ async def cb_stext(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     await show(
         cb,
-        f"📝 Введи текст — в конец автоматически добавится «{esc(BROADCAST_FOOTER)}»:",
+        f"📝 Введи текст — в конец автоматически добавится «{esc(BROADCAST_FOOTER)}» (если реклама не снята):",
         kb_cancel("set"),
     )
 
@@ -1082,7 +1312,12 @@ async def cb_gt(cb: CallbackQuery):
 
 # ----- всё остальное
 @router.message()
-async def fallback(m: Message):
+async def fallback(m: Message, bot: Bot):
+    u = m.from_user
+    if u and not is_user_verified(u.id):
+        await ensure_user_registered(bot, u)
+        await send_captcha(m, u.id)
+        return
     await m.answer(MAIN_TEXT, reply_markup=kb_main())
 
 
