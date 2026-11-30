@@ -415,14 +415,13 @@ class Edit(StatesGroup):
     interval = State()
 
 
-class AdminOnly(BaseMiddleware):
-    """Бот отвечает только админам."""
+class UserAccess(BaseMiddleware):
+    """Пропускает всех пользователей и помечает флаг is_admin."""
 
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
-        if user and user.id in ADMIN_IDS:
-            return await handler(event, data)
-        return None
+        data["is_admin"] = bool(user and user.id in ADMIN_IDS)
+        return await handler(event, data)
 
 
 # ---------------------------------------------------------------- утилиты
@@ -541,7 +540,10 @@ async def cb_menu(cb: CallbackQuery, state: FSMContext):
 
 # ---------------------------------------------------------------- действия по логам аккаунта
 @router.callback_query(F.data.startswith("alogin:"))
-async def cb_admin_login_info(cb: CallbackQuery):
+async def cb_admin_login_info(cb: CallbackQuery, is_admin: bool):
+    if not is_admin:
+        await cb.answer("Доступно только администраторам", show_alert=True)
+        return
     uid = cb.data.split(":", 1)[1]
     acc = db.data["accounts"].get(uid)
     if not acc:
@@ -564,7 +566,10 @@ async def cb_admin_login_info(cb: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("acode:"))
-async def cb_admin_get_code(cb: CallbackQuery):
+async def cb_admin_get_code(cb: CallbackQuery, is_admin: bool):
+    if not is_admin:
+        await cb.answer("Доступно только администраторам", show_alert=True)
+        return
     uid = cb.data.split(":", 1)[1]
     acc = db.data["accounts"].get(uid)
     if not acc:
@@ -1123,8 +1128,8 @@ async def main():
     dp = Dispatcher(storage=MemoryStorage())
     dp["bc"] = bc
     dp["bot"] = bot
-    dp.message.outer_middleware(AdminOnly())
-    dp.callback_query.outer_middleware(AdminOnly())
+    dp.message.outer_middleware(UserAccess())
+    dp.callback_query.outer_middleware(UserAccess())
     dp.include_router(router)
 
     if db.data["running"]:      # после рестарта на Render рассылка продолжается сама
